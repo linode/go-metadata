@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-resty/resty/v2"
@@ -25,6 +26,7 @@ type Logger = resty.Logger
 type Client struct {
 	managedTokenExpiry time.Time
 	resty              *resty.Client
+	tokenResty         *resty.Client
 	apiBaseURL         string
 	apiProtocol        string
 	apiVersion         string
@@ -56,14 +58,6 @@ func NewClient(ctx context.Context, opts ...ClientOption) (*Client, error) {
 
 	userAgent := DefaultUserAgent
 
-	if clientOpts.BaseURLOverride != "" {
-		result.SetBaseURL(clientOpts.BaseURLOverride)
-	}
-
-	if clientOpts.VersionOverride != "" {
-		result.SetVersion(clientOpts.VersionOverride)
-	}
-
 	if clientOpts.UserAgentPrefix != "" {
 		userAgent = fmt.Sprintf("%s %s", clientOpts.UserAgentPrefix, userAgent)
 	}
@@ -74,31 +68,57 @@ func NewClient(ctx context.Context, opts ...ClientOption) (*Client, error) {
 		result.resty = resty.New()
 	}
 
+	initialTokenDebug := clientOpts.Debug
 	if debugEnv, ok := os.LookupEnv("LINODE_DEBUG"); ok {
 		debugBool, err := strconv.ParseBool(debugEnv)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse debug bool: %s", err)
 		}
-		result.resty.SetDebug(debugBool)
+		initialTokenDebug = initialTokenDebug || debugBool
+	}
+
+	result.resty.SetDebug(clientOpts.Debug).
+		OnRequestLog(func(log *resty.RequestLog) error {
+			redactMetadataTokenHeader(log.Header)
+			return nil
+		})
+	if clientOpts.DebugLogger != nil {
+		result.resty.SetLogger(clientOpts.DebugLogger)
+	}
+
+	// Token requests use the same transport and headers with a stricter response log.
+	result.tokenResty = result.resty.Clone().OnResponseLog(func(log *resty.ResponseLog) error {
+		redactMetadataTokenHeader(log.Header)
+		log.Body = "[REDACTED]"
+		return nil
+	})
+	result.resty.OnResponseLog(func(log *resty.ResponseLog) error {
+		redactMetadataTokenHeader(log.Header)
+		return nil
+	})
+
+	if clientOpts.BaseURLOverride != "" {
+		result.SetBaseURL(clientOpts.BaseURLOverride)
+	}
+	if clientOpts.VersionOverride != "" {
+		result.SetVersion(clientOpts.VersionOverride)
 	}
 
 	result.updateHostURL()
 	result.setUserAgent(userAgent)
 
 	if clientOpts.ManagedToken && clientOpts.StartingToken == "" {
+		result.tokenResty.SetDebug(initialTokenDebug)
 		if _, err := result.RefreshToken(ctx, result.managedTokenOpts...); err != nil {
 			return nil, fmt.Errorf("failed to refresh metadata token: %s", err)
 		}
+		result.tokenResty.SetDebug(clientOpts.Debug)
 	} else if clientOpts.StartingToken != "" {
 		result.UseToken(clientOpts.StartingToken)
 	}
 
-	result.resty.SetDebug(clientOpts.Debug)
-	if clientOpts.DebugLogger != nil {
-		result.resty.SetLogger(clientOpts.DebugLogger)
-	}
-
-	result.resty.OnBeforeRequest(result.middlewareTokenRefresh)
+	result.resty.OnBeforeRequest(result.middlewareTokenRefresh).
+		OnBeforeRequest(disableAuthenticatedCurlLogs)
 
 	return &result, nil
 }
@@ -141,14 +161,19 @@ func (c *Client) updateHostURL() {
 		apiProto = c.apiProtocol
 	}
 
-	c.resty.SetBaseURL(fmt.Sprintf("%s://%s/%s", apiProto, baseURL, apiVersion))
+	base := fmt.Sprintf("%s://%s/%s", apiProto, baseURL, apiVersion)
+	c.resty.SetBaseURL(base)
+	c.tokenResty.SetBaseURL(base)
 }
 
 // middlewareTokenRefresh handles automatically refreshing managed tokens.
 func (c *Client) middlewareTokenRefresh(_ *resty.Client, r *resty.Request) error {
-	// Don't run this middleware when generating tokens
-	if r.URL == "token" {
-		return nil
+	// Raw token requests through R also need to keep their response bodies private.
+	if r.Method == http.MethodPut {
+		if target, err := url.Parse(r.URL); err == nil && path.Base(target.Path) == tokenEndpoint {
+			r.SetDebug(false)
+			return nil
+		}
 	}
 
 	if !c.managedToken || time.Now().Before(c.managedTokenExpiry) {
@@ -165,11 +190,36 @@ func (c *Client) middlewareTokenRefresh(_ *resty.Client, r *resty.Request) error
 
 // R wraps resty's R method
 func (c *Client) R(ctx context.Context) *resty.Request {
-	return c.resty.R().
+	return newRequest(ctx, c.resty)
+}
+
+func newRequest(ctx context.Context, client *resty.Client) *resty.Request {
+	return client.R().
 		ExpectContentType("application/json").
 		SetHeader("Content-Type", "application/json").
 		SetContext(ctx).
 		SetError(APIError{})
+}
+
+func redactMetadataTokenHeader(headers http.Header) {
+	for name := range headers {
+		if strings.EqualFold(name, metadataTokenHeader) {
+			headers[name] = []string{"[REDACTED]"}
+		}
+	}
+}
+
+func disableAuthenticatedCurlLogs(client *resty.Client, request *resty.Request) error {
+	// Resty generates cURL commands from the wire headers before its log hooks run.
+	for _, headers := range []http.Header{client.Header, request.Header} {
+		for name := range headers {
+			if strings.EqualFold(name, metadataTokenHeader) {
+				request.DisableGenerateCurlOnDebug()
+				return nil
+			}
+		}
+	}
+	return nil
 }
 
 func (c *Client) setUserAgent(userAgent string) *Client {
@@ -266,6 +316,7 @@ func ClientWithToken(token string) ClientOption {
 // ClientWithDebug enables debug mode for the metadata client.
 // If this option is specified, all metadata service API requests
 // and responses will be written to the client logger (default: stderr).
+// Metadata token headers and generated token bodies are redacted.
 //
 // To override the client logger, refer to ClientWithLogger.
 func ClientWithDebug() ClientOption {

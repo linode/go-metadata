@@ -7,6 +7,11 @@ import (
 	"time"
 )
 
+const (
+	metadataTokenHeader = "Metadata-Token"
+	tokenEndpoint       = "token"
+)
+
 type TokenOption func(opts *tokenCreateOpts)
 
 // TokenWithExpiry configures the expiry in seconds for a token.
@@ -32,11 +37,11 @@ func (c *Client) GenerateToken(ctx context.Context, opts ...TokenOption) (string
 		opt(&createOpts)
 	}
 
-	req := c.R(ctx).
+	req := newRequest(ctx, c.tokenResty).
 		SetResult(&[]string{}).
 		SetHeader("Metadata-Token-Expiry-Seconds", strconv.Itoa(createOpts.ExpirySeconds))
 
-	resp, err := req.Put("token")
+	resp, err := req.Put(tokenEndpoint)
 	if err != nil {
 		return "", err
 	}
@@ -52,7 +57,7 @@ func (c *Client) GenerateToken(ctx context.Context, opts ...TokenOption) (string
 
 // UseToken applies the given token to this Metadata client.
 func (c *Client) UseToken(token string) *Client {
-	c.resty.SetHeader("Metadata-Token", token)
+	c.resty.SetHeader(metadataTokenHeader, token)
 	return c
 }
 
