@@ -115,3 +115,35 @@ func TestMetadataTokenRedactedFromDebugLogs(t *testing.T) {
 		})
 	}
 }
+
+func TestTemplatedTokenRequestKeepsBodyOutOfDebugLogs(t *testing.T) {
+	const baseURL = "http://metadata.test"
+	const token = "templated-metadata-token-secret"
+	for _, tc := range []struct {
+		name       string
+		pathParams map[string]string
+		rawParams  map[string]string
+		requestURI string
+	}{
+		{name: "escaped parameter", pathParams: map[string]string{"endpoint": "token"}, requestURI: "/v1/token"},
+		{name: "raw parameter", rawParams: map[string]string{"endpoint": "%74oken?source=raw"}, requestURI: "/v1/%74oken?source=raw"},
+		{name: "escaped parameter takes precedence", pathParams: map[string]string{"endpoint": "token"}, rawParams: map[string]string{"endpoint": "instance"}, requestURI: "/v1/token"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			httpClient := &http.Client{}
+			httpmock.ActivateNonDefault(httpClient)
+			t.Cleanup(httpmock.DeactivateAndReset)
+			httpmock.RegisterResponder(http.MethodPut, baseURL+tc.requestURI, httpmock.NewJsonResponderOrPanic(200, []string{token}))
+
+			var logger bufferedLogger
+			ctx := context.Background()
+			client, err := NewClient(ctx, ClientWithBaseURL(baseURL), ClientWithHTTPClient(httpClient),
+				ClientWithoutManagedToken(), ClientWithDebug(), ClientWithLogger(&logger))
+			require.NoError(t, err)
+			resp, err := client.R(ctx).SetPathParams(tc.pathParams).SetRawPathParams(tc.rawParams).Put("{endpoint}")
+			require.NoError(t, err)
+			assert.JSONEq(t, `["`+token+`"]`, resp.String())
+			assert.NotContains(t, logger.String(), token)
+		})
+	}
+}

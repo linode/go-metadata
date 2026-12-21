@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +22,8 @@ const (
 )
 
 type Logger = resty.Logger
+
+var restyPathPlaceholder = regexp.MustCompile(`\{[^}]+\}`)
 
 // Client represents an instance of a Linode Metadata Service client.
 type Client struct {
@@ -167,10 +170,10 @@ func (c *Client) updateHostURL() {
 }
 
 // middlewareTokenRefresh handles automatically refreshing managed tokens.
-func (c *Client) middlewareTokenRefresh(_ *resty.Client, r *resty.Request) error {
+func (c *Client) middlewareTokenRefresh(client *resty.Client, r *resty.Request) error {
 	// Raw token requests through R also need to keep their response bodies private.
 	if r.Method == http.MethodPut {
-		if target, err := url.Parse(r.URL); err == nil && path.Base(target.Path) == tokenEndpoint {
+		if target, err := url.Parse(resolveRequestPathParams(client, r)); err == nil && path.Base(target.Path) == tokenEndpoint {
 			r.SetDebug(false)
 			return nil
 		}
@@ -186,6 +189,25 @@ func (c *Client) middlewareTokenRefresh(_ *resty.Client, r *resty.Request) error
 	}
 
 	return nil
+}
+
+func resolveRequestPathParams(client *resty.Client, r *resty.Request) string {
+	// Resty expands placeholders after this middleware. Match its precedence and
+	// escaping rules without modifying the URL that Resty will send.
+	return restyPathPlaceholder.ReplaceAllStringFunc(r.URL, func(placeholder string) string {
+		name := placeholder[1 : len(placeholder)-1]
+		for _, params := range []map[string]string{r.PathParams, client.PathParams} {
+			if value, ok := params[name]; ok {
+				return url.PathEscape(value)
+			}
+		}
+		for _, params := range []map[string]string{r.RawPathParams, client.RawPathParams} {
+			if value, ok := params[name]; ok {
+				return value
+			}
+		}
+		return placeholder
+	})
 }
 
 // R wraps resty's R method
