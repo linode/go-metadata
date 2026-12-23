@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -22,8 +21,6 @@ const (
 )
 
 type Logger = resty.Logger
-
-var restyPathPlaceholder = regexp.MustCompile(`\{[^}]+\}`)
 
 // Client represents an instance of a Linode Metadata Service client.
 type Client struct {
@@ -61,6 +58,14 @@ func NewClient(ctx context.Context, opts ...ClientOption) (*Client, error) {
 
 	userAgent := DefaultUserAgent
 
+	if clientOpts.BaseURLOverride != "" {
+		result.SetBaseURL(clientOpts.BaseURLOverride)
+	}
+
+	if clientOpts.VersionOverride != "" {
+		result.SetVersion(clientOpts.VersionOverride)
+	}
+
 	if clientOpts.UserAgentPrefix != "" {
 		userAgent = fmt.Sprintf("%s %s", clientOpts.UserAgentPrefix, userAgent)
 	}
@@ -71,23 +76,18 @@ func NewClient(ctx context.Context, opts ...ClientOption) (*Client, error) {
 		result.resty = resty.New()
 	}
 
-	initialTokenDebug := clientOpts.Debug
 	if debugEnv, ok := os.LookupEnv("LINODE_DEBUG"); ok {
 		debugBool, err := strconv.ParseBool(debugEnv)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse debug bool: %s", err)
 		}
-		initialTokenDebug = initialTokenDebug || debugBool
+		result.resty.SetDebug(debugBool)
 	}
 
-	result.resty.SetDebug(clientOpts.Debug).
-		OnRequestLog(func(log *resty.RequestLog) error {
-			redactMetadataTokenHeader(log.Header)
-			return nil
-		})
-	if clientOpts.DebugLogger != nil {
-		result.resty.SetLogger(clientOpts.DebugLogger)
-	}
+	result.resty.OnRequestLog(func(log *resty.RequestLog) error {
+		redactMetadataTokenHeader(log.Header)
+		return nil
+	})
 
 	// Token requests use the same transport and headers with a stricter response log.
 	result.tokenResty = result.resty.Clone().OnResponseLog(func(log *resty.ResponseLog) error {
@@ -100,28 +100,25 @@ func NewClient(ctx context.Context, opts ...ClientOption) (*Client, error) {
 		return nil
 	})
 
-	if clientOpts.BaseURLOverride != "" {
-		result.SetBaseURL(clientOpts.BaseURLOverride)
-	}
-	if clientOpts.VersionOverride != "" {
-		result.SetVersion(clientOpts.VersionOverride)
-	}
-
 	result.updateHostURL()
 	result.setUserAgent(userAgent)
 
 	if clientOpts.ManagedToken && clientOpts.StartingToken == "" {
-		result.tokenResty.SetDebug(initialTokenDebug)
 		if _, err := result.RefreshToken(ctx, result.managedTokenOpts...); err != nil {
 			return nil, fmt.Errorf("failed to refresh metadata token: %s", err)
 		}
-		result.tokenResty.SetDebug(clientOpts.Debug)
 	} else if clientOpts.StartingToken != "" {
 		result.UseToken(clientOpts.StartingToken)
 	}
 
-	result.resty.OnBeforeRequest(result.middlewareTokenRefresh).
-		OnBeforeRequest(disableAuthenticatedCurlLogs)
+	for _, client := range []*resty.Client{result.resty, result.tokenResty} {
+		client.SetDebug(clientOpts.Debug)
+		if clientOpts.DebugLogger != nil {
+			client.SetLogger(clientOpts.DebugLogger)
+		}
+	}
+
+	result.resty.OnBeforeRequest(result.middlewareTokenRefresh)
 
 	return &result, nil
 }
@@ -170,13 +167,10 @@ func (c *Client) updateHostURL() {
 }
 
 // middlewareTokenRefresh handles automatically refreshing managed tokens.
-func (c *Client) middlewareTokenRefresh(client *resty.Client, r *resty.Request) error {
-	// Raw token requests through R also need to keep their response bodies private.
-	if r.Method == http.MethodPut {
-		if target, err := url.Parse(resolveRequestPathParams(client, r)); err == nil && path.Base(target.Path) == tokenEndpoint {
-			r.SetDebug(false)
-			return nil
-		}
+func (c *Client) middlewareTokenRefresh(_ *resty.Client, r *resty.Request) error {
+	// Don't run this middleware when generating tokens
+	if r.URL == tokenEndpoint {
+		return nil
 	}
 
 	if !c.managedToken || time.Now().Before(c.managedTokenExpiry) {
@@ -191,26 +185,8 @@ func (c *Client) middlewareTokenRefresh(client *resty.Client, r *resty.Request) 
 	return nil
 }
 
-func resolveRequestPathParams(client *resty.Client, r *resty.Request) string {
-	// Resty expands placeholders after this middleware. Match its precedence and
-	// escaping rules without modifying the URL that Resty will send.
-	return restyPathPlaceholder.ReplaceAllStringFunc(r.URL, func(placeholder string) string {
-		name := placeholder[1 : len(placeholder)-1]
-		for _, params := range []map[string]string{r.PathParams, client.PathParams} {
-			if value, ok := params[name]; ok {
-				return url.PathEscape(value)
-			}
-		}
-		for _, params := range []map[string]string{r.RawPathParams, client.RawPathParams} {
-			if value, ok := params[name]; ok {
-				return value
-			}
-		}
-		return placeholder
-	})
-}
-
-// R wraps resty's R method
+// R wraps Resty's R method. Use GenerateToken or RefreshToken for token issuance
+// with response body redaction. Resty's optional cURL output can include credentials.
 func (c *Client) R(ctx context.Context) *resty.Request {
 	return newRequest(ctx, c.resty)
 }
@@ -229,19 +205,6 @@ func redactMetadataTokenHeader(headers http.Header) {
 			headers[name] = []string{"[REDACTED]"}
 		}
 	}
-}
-
-func disableAuthenticatedCurlLogs(client *resty.Client, request *resty.Request) error {
-	// Resty generates cURL commands from the wire headers before its log hooks run.
-	for _, headers := range []http.Header{client.Header, request.Header} {
-		for name := range headers {
-			if strings.EqualFold(name, metadataTokenHeader) {
-				request.DisableGenerateCurlOnDebug()
-				return nil
-			}
-		}
-	}
-	return nil
 }
 
 func (c *Client) setUserAgent(userAgent string) *Client {
@@ -336,9 +299,10 @@ func ClientWithToken(token string) ClientOption {
 }
 
 // ClientWithDebug enables debug mode for the metadata client.
-// If this option is specified, all metadata service API requests
-// and responses will be written to the client logger (default: stderr).
-// Metadata token headers and generated token bodies are redacted.
+// After initialization, API requests and responses are written to the client
+// logger (default: stderr). Debug logs redact Metadata-Token headers and token
+// issuance bodies from GenerateToken and RefreshToken.
+// LINODE_DEBUG controls logging of the initial managed token request to stderr.
 //
 // To override the client logger, refer to ClientWithLogger.
 func ClientWithDebug() ClientOption {

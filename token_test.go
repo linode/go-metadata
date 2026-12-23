@@ -6,8 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"testing"
-	"time"
 
 	"github.com/jarcoal/httpmock"
 	"github.com/stretchr/testify/assert"
@@ -56,94 +56,92 @@ func (l *bufferedLogger) Warnf(format string, args ...any)  { fmt.Fprintf(l, for
 func (l *bufferedLogger) Debugf(format string, args ...any) { fmt.Fprintf(l, format, args...) }
 
 func TestMetadataTokenRedactedFromDebugLogs(t *testing.T) {
-	for _, envDebug := range []bool{false, true} {
-		t.Run(fmt.Sprintf("env_debug_%t", envDebug), func(t *testing.T) {
-			t.Setenv("LINODE_DEBUG", fmt.Sprint(envDebug))
-			ctx := context.Background()
-			const baseURL = "http://metadata.test"
-			const initialToken = "initial-metadata-token-secret"
-			const refreshedToken = "refreshed-metadata-token-secret"
-			const rawToken = "raw-metadata-token-secret"
-			httpClient := &http.Client{}
-			httpmock.ActivateNonDefault(httpClient)
-			t.Cleanup(httpmock.DeactivateAndReset)
-			tokens := []string{initialToken, refreshedToken, rawToken}
-			httpmock.RegisterResponder(http.MethodPut, baseURL+"/v1/token", func(req *http.Request) (*http.Response, error) {
-				require.NotEmpty(t, tokens)
-				token := tokens[0]
-				tokens = tokens[1:]
-				return httpmock.NewJsonResponse(200, []string{token})
-			})
-			var sentToken string
-			httpmock.RegisterResponder(http.MethodGet, baseURL+"/v1/instance", func(req *http.Request) (*http.Response, error) {
-				sentToken = req.Header.Get(metadataTokenHeader)
-				return httpmock.NewJsonResponse(200, map[string]string{"label": "debug-response-label"})
+	for _, tc := range []struct {
+		name        string
+		envDebug    string
+		clientDebug bool
+	}{
+		{name: "debug option", envDebug: "false", clientDebug: true},
+		{name: "environment", envDebug: "true"},
+		{name: "environment and debug option", envDebug: "true", clientDebug: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("LINODE_DEBUG", tc.envDebug)
+			stderr, err := os.CreateTemp(t.TempDir(), "stderr")
+			require.NoError(t, err)
+			originalStderr := os.Stderr
+			os.Stderr = stderr
+			t.Cleanup(func() {
+				os.Stderr = originalStderr
+				assert.NoError(t, stderr.Close())
 			})
 
+			const initialToken = "initial-metadata-token-secret"
+			const generatedToken = "generated-metadata-token-secret"
+			const refreshedToken = "refreshed-metadata-token-secret"
+			const responseHeaderToken = "response-header-token-secret"
+			const label = "debug-response-label"
+			httpClient := &http.Client{}
+			transport := httpmock.NewMockTransport()
+			httpClient.Transport = transport
+			transport.RegisterResponder(http.MethodPut, mockMetadataHost+"/token", httpmock.ResponderFromMultipleResponses([]*http.Response{
+				httpmock.NewJsonResponseOrPanic(http.StatusOK, []string{initialToken}),
+				httpmock.NewJsonResponseOrPanic(http.StatusOK, []string{generatedToken}),
+				httpmock.NewJsonResponseOrPanic(http.StatusOK, []string{refreshedToken}),
+			}))
+			var sentToken string
+			transport.RegisterResponder(http.MethodGet, mockMetadataHost+"/instance", func(req *http.Request) (*http.Response, error) {
+				sentToken = req.Header.Get(metadataTokenHeader)
+				resp := httpmock.NewJsonResponseOrPanic(http.StatusOK, map[string]string{"label": label})
+				resp.Header.Set(metadataTokenHeader, responseHeaderToken)
+				return resp, nil
+			})
+
+			ctx := context.Background()
 			var logger bufferedLogger
-			opts := []ClientOption{ClientWithBaseURL(baseURL), ClientWithHTTPClient(httpClient), ClientWithLogger(&logger)}
-			if !envDebug {
+			opts := []ClientOption{ClientWithHTTPClient(httpClient), ClientWithLogger(&logger)}
+			if tc.clientDebug {
 				opts = append(opts, ClientWithDebug())
 			}
 			client, err := NewClient(ctx, opts...)
 			require.NoError(t, err)
-			client.managedTokenExpiry = time.Now().Add(time.Hour)
+			assert.Empty(t, logger.String(), "the custom logger is installed after initialization")
 
-			_, err = client.R(ctx).EnableGenerateCurlOnDebug().Get("instance")
+			token, err := client.GenerateToken(ctx)
 			require.NoError(t, err)
-			assert.Equal(t, initialToken, sentToken)
+			assert.Equal(t, generatedToken, token)
+			assert.NotContains(t, logger.String(), generatedToken)
+			logger.Reset()
 
-			client.managedTokenExpiry = time.Time{}
-			_, err = client.GetInstance(ctx)
+			instance, err := client.GetInstance(ctx)
 			require.NoError(t, err)
+			assert.Equal(t, label, instance.Label)
 			assert.Equal(t, refreshedToken, sentToken)
 
-			resp, err := client.R(ctx).Put(baseURL + "/v1/token")
-			require.NoError(t, err)
-			assert.JSONEq(t, `["`+rawToken+`"]`, resp.String())
-
 			output := logger.String()
-			assert.NotContains(t, output, initialToken)
-			assert.NotContains(t, output, refreshedToken)
-			assert.NotContains(t, output, rawToken)
-			assert.Contains(t, output, "/v1/token")
-			if !envDebug {
-				assert.Contains(t, output, "Metadata-Token: [REDACTED]")
+			if tc.clientDebug {
+				assert.Contains(t, output, "/v1/token")
 				assert.Contains(t, output, "/v1/instance")
-				assert.Contains(t, output, "debug-response-label")
+				assert.Contains(t, output, "User-Agent: go-metadata")
+				assert.Contains(t, output, "Metadata-Token: [REDACTED]")
+				assert.Contains(t, output, label)
+			} else {
+				assert.Empty(t, output)
 			}
-		})
-	}
-}
+			for _, secret := range []string{initialToken, refreshedToken, responseHeaderToken} {
+				assert.NotContains(t, output, secret)
+			}
 
-func TestTemplatedTokenRequestKeepsBodyOutOfDebugLogs(t *testing.T) {
-	const baseURL = "http://metadata.test"
-	const token = "templated-metadata-token-secret"
-	for _, tc := range []struct {
-		name       string
-		pathParams map[string]string
-		rawParams  map[string]string
-		requestURI string
-	}{
-		{name: "escaped parameter", pathParams: map[string]string{"endpoint": "token"}, requestURI: "/v1/token"},
-		{name: "raw parameter", rawParams: map[string]string{"endpoint": "%74oken?source=raw"}, requestURI: "/v1/%74oken?source=raw"},
-		{name: "escaped parameter takes precedence", pathParams: map[string]string{"endpoint": "token"}, rawParams: map[string]string{"endpoint": "instance"}, requestURI: "/v1/token"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			httpClient := &http.Client{}
-			httpmock.ActivateNonDefault(httpClient)
-			t.Cleanup(httpmock.DeactivateAndReset)
-			httpmock.RegisterResponder(http.MethodPut, baseURL+tc.requestURI, httpmock.NewJsonResponderOrPanic(200, []string{token}))
-
-			var logger bufferedLogger
-			ctx := context.Background()
-			client, err := NewClient(ctx, ClientWithBaseURL(baseURL), ClientWithHTTPClient(httpClient),
-				ClientWithoutManagedToken(), ClientWithDebug(), ClientWithLogger(&logger))
+			stderrOutput, err := os.ReadFile(stderr.Name())
 			require.NoError(t, err)
-			resp, err := client.R(ctx).SetPathParams(tc.pathParams).SetRawPathParams(tc.rawParams).Put("{endpoint}")
-			require.NoError(t, err)
-			assert.JSONEq(t, `["`+token+`"]`, resp.String())
-			assert.NotContains(t, logger.String(), token)
+			if tc.envDebug == "true" {
+				assert.Contains(t, string(stderrOutput), "/v1/token")
+				assert.Contains(t, string(stderrOutput), "[REDACTED]")
+				assert.Equal(t, 1, bytes.Count(stderrOutput, []byte("/v1/token")))
+				assert.NotContains(t, string(stderrOutput), initialToken)
+			} else {
+				assert.Empty(t, stderrOutput)
+			}
 		})
 	}
 }
